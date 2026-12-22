@@ -1,3 +1,5 @@
+import type { BranchConfig } from "./branches";
+import { parseBranches } from "./branches";
 import {
   existsSync,
   mkdirSync,
@@ -111,9 +113,22 @@ export const DEFAULT_STRONG_MODEL_PATTERNS = [
 
 export interface TierConfig {
   model: string;
+  /**
+   * Name of a top-level `models` alias to inherit model/variant/effort/thinking/
+   * reasoning/capabilities from. Every field written on the tier itself wins
+   * over the alias. Loading resolves the alias, so the registration path always
+   * sees a plain `model` (see {@link ModelAlias}).
+   */
+  use?: string;
   /** Host-enforced read-only tools. Defaults to true for fast, false otherwise. */
   readOnly?: boolean;
   variant?: string;
+  /**
+   * What the model behind this tier can actually do (`text`, `vision`, `audio`,
+   * ...). Declared here or inherited from a `models` alias; used to catch a
+   * `branches` entry bound to a model that cannot supply its capability.
+   */
+  capabilities?: string[];
   /**
    * Provider-agnostic effort. Loses to an explicit `thinking` budget on
    * Anthropic and to an explicit `reasoning.effort` on OpenAI. When unset, no
@@ -122,6 +137,12 @@ export interface TierConfig {
   effort?: EffortLevel;
   thinking?: ThinkingConfig;
   reasoning?: ReasoningConfig;
+  /**
+   * Inline provider-profile override for this tier's model. Merged over the
+   * matching `providers` entry, so one model on a mixed-protocol gateway can
+   * pin its own knob without splitting the provider into prefixes.
+   */
+  provider?: ProviderProfileOverride;
   costRatio?: number;
   color?: string;
   /** Optional human-readable blurb shown in `/tiers` and the agent registration. */
@@ -142,6 +163,81 @@ export interface TierConfig {
    */
   candidates?: TierCandidate[];
 }
+
+/**
+ * A named model identity a tier can inherit from with `"use": "<alias>"`.
+ *
+ * Aliases exist so the same model+variant+effort bundle is written once instead
+ * of repeated across presets and override layers. Sub-types are exactly the ones
+ * {@link TierConfig} uses, so a field can move between the two without changing
+ * meaning.
+ */
+export interface ModelAlias {
+  /** `provider/model` reference, as on a tier. */
+  model: string;
+  variant?: string;
+  effort?: EffortLevel;
+  thinking?: ThinkingConfig;
+  reasoning?: ReasoningConfig;
+  capabilities?: string[];
+  /** Inline provider-profile override for this model (merged over `providers`). */
+  provider?: ProviderProfileOverride;
+}
+
+/** Model families a provider profile can declare. */
+export const PROVIDER_FAMILIES = ["anthropic", "openai", "google", "other"] as const;
+export type ProviderFamily = (typeof PROVIDER_FAMILIES)[number];
+
+/**
+ * Provider-specific key a provider-agnostic `effort` is sent as:
+ * - `effort` — Anthropic (`output_config.effort`)
+ * - `reasoningEffort` — OpenAI (`reasoning_effort`)
+ * - `thinkingLevel` — Google `thinkingConfig.thinkingLevel` (Gemini 3/4)
+ * - `thinkingBudget` — Google `thinkingConfig.thinkingBudget` (Gemini 2.5)
+ */
+export const EFFORT_KNOBS = [
+  "effort",
+  "reasoningEffort",
+  "thinkingLevel",
+  "thinkingBudget",
+] as const;
+export type EffortKnob = (typeof EFFORT_KNOBS)[number];
+
+/**
+ * Declarative capability profile of a provider, keyed by a `providers` key.
+ *
+ * A key may be a provider id (the part of `provider/model` before the first
+ * `/`), a provider plus a model prefix (`opencode-go/kimi-`), or a full model
+ * reference (`opencode-go/kimi-k2.7-code`). Matching prefers an exact full
+ * reference, then the longest `provider/prefix` key, then the provider id, so a
+ * gateway that serves several upstream families can be described per family.
+ *
+ * `effortKnob` says which wire key receives a tier's `effort`; `null` means the
+ * provider has no such knob and effort is intentionally dropped without a
+ * warning. `maxEffort` caps the requested level: levels above it are clamped
+ * with a one-time warning (Anthropic accepts `max`, OpenAI's
+ * `reasoning_effort` stops at `high`).
+ */
+export interface ProviderProfile {
+  family: ProviderFamily;
+  effortKnob: EffortKnob | null;
+  /** Defaults: anthropic → `max`, openai → `high`, google/other → `null`. */
+  maxEffort?: EffortLevel | null;
+  /**
+   * Token budgets used when `effortKnob` is `thinkingBudget`. Defaults:
+   * low 2048, medium 8192, high 16384, xhigh 24576, max 32768.
+   * `includeThoughts: true` is always sent with a thinking budget.
+   */
+  thinkingBudgets?: Partial<Record<EffortLevel, number>>;
+}
+
+/**
+ * Per-model override of a provider profile. Every field is optional and is
+ * merged over the matched `providers` entry (or over the model-id heuristics
+ * when no key matches), so a single model on a mixed-protocol gateway can pick
+ * its own wire knob without splitting the provider into prefixes.
+ */
+export type ProviderProfileOverride = Partial<ProviderProfile>;
 
 export type Preset = Record<string, TierConfig>;
 
@@ -474,6 +570,24 @@ export interface RouterConfig {
   modelGenerations?: ModelGenerationsConfig;
   /** Read-only tool-call caps per tier, enforced at runtime via tool.execute.after banner injection. */
   tierCaps?: Record<string, number>;
+  /**
+   * Capability axis: named branches (vision/audio/frontend/...) declared beside
+   * the cost tiers. Each entry only describes when to dispatch the already
+   * registered tier; registration itself comes from the active preset.
+   */
+  branches?: Record<string, BranchConfig>;
+  /**
+   * Named model aliases (`"use": "<alias>"` on a tier). Plain objects, so layers
+   * deep-merge them like any other block; a field written on the tier wins.
+   */
+  models?: Record<string, ModelAlias>;
+  /**
+   * Declarative provider capability profiles keyed by provider id, a
+   * `provider/model-prefix` string, or a full model reference. Replaces the
+   * model-id guessing in `src/router/agent-options.ts`; an unmatched model
+   * still falls back to the old heuristics, with a one-time warning.
+   */
+  providers?: Record<string, ProviderProfile>;
   enforcement?: EnforcementConfig;
   /**
    * Claude-model anti-narration guardrail. When true, appends the anti-narration
@@ -965,6 +1079,16 @@ function validatePresets(obj: Record<string, unknown>): Record<string, unknown> 
           `tiers.json: '${presetName}.${tierName}.variant' must be a non-empty string without whitespace or '#' (got ${describeValue(t.variant)})`,
         );
       }
+      const providerOverride = t.provider === null ? undefined : t.provider;
+      if (providerOverride !== undefined) {
+        if (!isPlainObject(providerOverride)) {
+          throw new Error(
+            `tiers.json: '${presetName}.${tierName}.provider' must be an object`,
+          );
+        }
+        // Inline overrides are partial: only the keys written are validated.
+        validateProviderProfile(providerOverride, `${presetName}.${tierName}.provider`, false);
+      }
       const candidates = validateTierCandidates(t, `${presetName}.${tierName}`, tierName);
       const rungs = tierPresetRungs(tierName, t, t.model, candidates);
       presetRungs.current.push(...rungs.current);
@@ -1135,6 +1259,408 @@ function validateModelGenerations(obj: Record<string, unknown>): void {
     ) {
       throw new Error("tiers.json: modelGenerations.strong must be an array");
     }
+  }
+}
+
+/**
+ * Validate a provider profile or an inline per-model override. `complete`
+ * separates the two shapes: a `providers` entry must state `family` and
+ * `effortKnob` (a profile that says nothing would silently disable the
+ * heuristic fallback), while a model-level `provider` override may set any
+ * subset and is merged over the matched entry.
+ */
+function validateProviderProfile(
+  value: Record<string, unknown>,
+  where: string,
+  complete: boolean,
+): ProviderProfileOverride {
+  const profile: ProviderProfileOverride = {};
+  const family = value.family === null ? undefined : value.family;
+  if (family !== undefined) {
+    if (
+      typeof family !== "string" ||
+      !PROVIDER_FAMILIES.some((f) => f === family)
+    ) {
+      throw new Error(
+        `tiers.json: '${where}.family' must be one of ${PROVIDER_FAMILIES.join(", ")}`,
+      );
+    }
+    profile.family = family as ProviderFamily;
+  } else if (complete) {
+    throw new Error(
+      `tiers.json: '${where}.family' must be one of ${PROVIDER_FAMILIES.join(", ")}`,
+    );
+  }
+
+  if (value.effortKnob === undefined) {
+    if (complete) {
+      throw new Error(
+        `tiers.json: '${where}.effortKnob' must be one of ${EFFORT_KNOBS.join(", ")}, or null`,
+      );
+    }
+  } else if (
+    value.effortKnob !== null &&
+    !EFFORT_KNOBS.some((knob) => knob === value.effortKnob)
+  ) {
+    throw new Error(
+      `tiers.json: '${where}.effortKnob' must be one of ${EFFORT_KNOBS.join(", ")}, or null`,
+    );
+  } else {
+    profile.effortKnob = value.effortKnob as EffortKnob | null;
+  }
+
+  if (value.maxEffort !== undefined) {
+    if (
+      value.maxEffort !== null &&
+      !EFFORT_LEVELS.some((level) => level === value.maxEffort)
+    ) {
+      throw new Error(
+        `tiers.json: '${where}.maxEffort' must be one of ${EFFORT_LEVELS.join(", ")}, or null`,
+      );
+    }
+    profile.maxEffort = value.maxEffort as EffortLevel | null;
+  }
+
+  if (value.thinkingBudgets !== undefined) {
+    if (!isPlainObject(value.thinkingBudgets)) {
+      throw new Error(
+        `tiers.json: '${where}.thinkingBudgets' must map effort levels to token budgets`,
+      );
+    }
+    const budgets: Partial<Record<EffortLevel, number>> = {};
+    for (const [level, tokens] of Object.entries(value.thinkingBudgets)) {
+      if (!EFFORT_LEVELS.some((l) => l === level)) {
+        throw new Error(
+          `tiers.json: '${where}.thinkingBudgets.${level}' must use one of ${EFFORT_LEVELS.join(", ")}`,
+        );
+      }
+      if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens <= 0) {
+        throw new Error(
+          `tiers.json: '${where}.thinkingBudgets.${level}' must be a positive number`,
+        );
+      }
+      budgets[level as EffortLevel] = tokens;
+    }
+    profile.thinkingBudgets = budgets;
+  }
+
+  return profile;
+}
+
+/**
+ * Validate the optional `models` alias registry. Absent/null ⇒ undefined; a
+ * present object is checked entry by entry so a typo fails at load time instead
+ * of leaving a tier that can never resolve.
+ */
+function validateModels(raw: unknown): Record<string, ModelAlias> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainObject(raw)) {
+    throw new Error("tiers.json: 'models' must be an object");
+  }
+  const out: Record<string, ModelAlias> = {};
+  for (const [name, value] of Object.entries(raw)) {
+    const where = `models.${name}`;
+    if (!isPlainObject(value)) {
+      throw new Error(`tiers.json: '${where}' must be an object`);
+    }
+    const alias: ModelAlias = {
+      model: (() => {
+        if (typeof value.model !== "string" || value.model.trim() === "") {
+          throw new Error(`tiers.json: '${where}.model' must be a non-empty string`);
+        }
+        return value.model;
+      })(),
+    };
+    // `null` on an optional field means "nothing declared here", exactly like an
+    // absent key. This mirrors the tier-level `variant: null` idiom and, more
+    // importantly, keeps a harmless `"variant": null` from rejecting the whole
+    // config: a load-time throw here silently unregisters every tier agent.
+    const variant = value.variant === null ? undefined : value.variant;
+    const effort = value.effort === null ? undefined : value.effort;
+    const thinking = value.thinking === null ? undefined : value.thinking;
+    const reasoning = value.reasoning === null ? undefined : value.reasoning;
+    const capabilities = value.capabilities === null ? undefined : value.capabilities;
+    const provider = value.provider === null ? undefined : value.provider;
+    if (variant !== undefined) {
+      if (typeof variant !== "string" || !VARIANT_ID_PATTERN.test(variant)) {
+        throw new Error(
+          `tiers.json: '${where}.variant' must be a non-empty string without whitespace or '#' (got ${describeValue(variant)})`,
+        );
+      }
+      alias.variant = variant;
+    }
+    if (effort !== undefined) {
+      if (!EFFORT_LEVELS.some((level) => level === effort)) {
+        throw new Error(
+          `tiers.json: '${where}.effort' must be one of ${EFFORT_LEVELS.join(", ")} (got ${describeValue(effort)})`,
+        );
+      }
+      alias.effort = effort as EffortLevel;
+    }
+    if (thinking !== undefined) {
+      if (!isPlainObject(thinking)) {
+        throw new Error(`tiers.json: '${where}.thinking' must be an object`);
+      }
+      if (
+        thinking.budgetTokens !== undefined &&
+        (typeof thinking.budgetTokens !== "number" ||
+          !Number.isFinite(thinking.budgetTokens))
+      ) {
+        throw new Error(`tiers.json: '${where}.thinking.budgetTokens' must be a number`);
+      }
+      alias.thinking = { ...(thinking as ThinkingConfig) };
+    }
+    if (reasoning !== undefined) {
+      if (!isPlainObject(reasoning)) {
+        throw new Error(`tiers.json: '${where}.reasoning' must be an object`);
+      }
+      const reasoningConfig = reasoning as Record<string, unknown>;
+      if (
+        reasoningConfig.effort !== undefined &&
+        !["low", "medium", "high"].some((level) => level === reasoningConfig.effort)
+      ) {
+        throw new Error(
+          `tiers.json: '${where}.reasoning.effort' must be one of low, medium, high (got ${describeValue(reasoningConfig.effort)})`,
+        );
+      }
+      if (
+        reasoningConfig.summary !== undefined &&
+        !["auto", "always", "never"].some((style) => style === reasoningConfig.summary)
+      ) {
+        throw new Error(
+          `tiers.json: '${where}.reasoning.summary' must be one of auto, always, never (got ${describeValue(reasoningConfig.summary)})`,
+        );
+      }
+      alias.reasoning = { ...(reasoning as ReasoningConfig) };
+    }
+    if (capabilities !== undefined) {
+      if (!Array.isArray(capabilities)) {
+        throw new Error(`tiers.json: '${where}.capabilities' must be an array of strings`);
+      }
+      for (const [i, capability] of capabilities.entries()) {
+        if (typeof capability !== "string" || capability.trim() === "") {
+          throw new Error(
+            `tiers.json: '${where}.capabilities[${i}]' must be a non-empty string`,
+          );
+        }
+      }
+      alias.capabilities = [...(capabilities as string[])];
+    }
+    if (provider !== undefined) {
+      if (!isPlainObject(provider)) {
+        throw new Error(`tiers.json: '${where}.provider' must be an object`);
+      }
+      alias.provider = validateProviderProfile(provider, `${where}.provider`, false);
+    }
+    out[name] = alias;
+  }
+  return out;
+}
+
+/**
+ * Validate the optional `providers` capability profiles. `family` and
+ * `effortKnob` are required because a profile that says nothing is worse than
+ * no profile at all: it would silently disable the heuristic fallback.
+ */
+function validateProviders(raw: unknown): Record<string, ProviderProfile> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainObject(raw)) {
+    throw new Error("tiers.json: 'providers' must be an object");
+  }
+  const out: Record<string, ProviderProfile> = {};
+  for (const [id, value] of Object.entries(raw)) {
+    // A key may be a provider id, `provider/prefix`, or a full model reference.
+    // Plain ids are unchanged; a key containing `/` must be a usable prefix:
+    // non-empty, no whitespace, and at least one character after the slash.
+    const slash = id.indexOf("/");
+    if (slash !== -1 && (id.length === 0 || slash === id.length - 1 || /\s/.test(id))) {
+      throw new Error(
+        `tiers.json: provider key '${id}' must be 'provider/prefix' with no whitespace and a model prefix after the '/'`,
+      );
+    }
+    const where = `providers.${id}`;
+    if (!isPlainObject(value)) {
+      throw new Error(`tiers.json: '${where}' must be an object`);
+    }
+    out[id] = validateProviderProfile(value, where, true) as ProviderProfile;
+  }
+  return out;
+}
+
+/**
+ * Resolve one tier's `use` alias and its clearable `variant`.
+ *
+ * Returns the input object itself when there is nothing to do, so an
+ * alias-free config keeps the exact objects it was parsed with. `variant: null`
+ * means "no variant", and it also wins over an alias's own variant — the tier
+ * said so explicitly.
+ */
+function resolveTierAlias(
+  tier: Record<string, unknown>,
+  where: string,
+  models: Record<string, ModelAlias> | undefined,
+): Record<string, unknown> {
+  const clearedVariant = tier.variant === null;
+  const use = tier.use;
+  if (!clearedVariant && use === undefined) return tier;
+
+  const out: Record<string, unknown> = { ...tier };
+  if (clearedVariant) delete out.variant;
+  if (use === undefined) return out;
+
+  if (typeof use !== "string" || use.trim() === "") {
+    throw new Error(`tiers.json: '${where}.use' must be a non-empty alias name`);
+  }
+  const alias =
+    models !== undefined && Object.hasOwn(models, use) ? models[use] : undefined;
+  if (alias === undefined) {
+    const names = models === undefined ? [] : Object.keys(models);
+    throw new Error(
+      `tiers.json: '${where}.use' is '${use}', which is not a defined alias (defined: ${names.length > 0 ? names.join(", ") : "none"})`,
+    );
+  }
+
+  if (out.model === undefined) out.model = alias.model;
+  if (!clearedVariant && out.variant === undefined && alias.variant !== undefined) {
+    out.variant = alias.variant;
+  }
+  if (out.effort === undefined && alias.effort !== undefined) out.effort = alias.effort;
+  if (out.thinking === undefined && alias.thinking !== undefined) {
+    out.thinking = { ...alias.thinking };
+  }
+  if (out.reasoning === undefined && alias.reasoning !== undefined) {
+    out.reasoning = { ...alias.reasoning };
+  }
+  if (out.capabilities === undefined && alias.capabilities !== undefined) {
+    out.capabilities = [...alias.capabilities];
+  }
+  if (out.provider === undefined && alias.provider !== undefined) {
+    out.provider = { ...alias.provider };
+  }
+  return out;
+}
+
+/**
+ * Resolve `use`/`variant: null` across every preset before validation and
+ * registration, so everything downstream (rung checks, `/tiers`, subagents,
+ * agent definitions) sees a plain tier. Presets are rebuilt only when a tier
+ * actually changed.
+ */
+function resolveModelAliases(
+  presetsRaw: unknown,
+  models: Record<string, ModelAlias> | undefined,
+): unknown {
+  if (!isPlainObject(presetsRaw)) return presetsRaw;
+  let changed = false;
+  const presets: Record<string, unknown> = {};
+  for (const [presetName, preset] of Object.entries(presetsRaw)) {
+    if (!isPlainObject(preset)) {
+      presets[presetName] = preset;
+      continue;
+    }
+    let presetChanged = false;
+    const tiers: Record<string, unknown> = {};
+    for (const [tierName, tier] of Object.entries(preset)) {
+      if (!isPlainObject(tier)) {
+        tiers[tierName] = tier;
+        continue;
+      }
+      const resolved = resolveTierAlias(tier, `${presetName}.${tierName}`, models);
+      if (resolved !== tier) presetChanged = true;
+      tiers[tierName] = resolved;
+    }
+    if (presetChanged) changed = true;
+    presets[presetName] = presetChanged ? tiers : preset;
+  }
+  return changed ? presets : presetsRaw;
+}
+
+/** The tiers of the active preset (case-insensitive name match, like `/preset`). */
+function activePresetTiers(
+  presets: Record<string, unknown>,
+  activePreset: unknown,
+): Record<string, unknown> | undefined {
+  if (typeof activePreset !== "string") return undefined;
+  const exact = presets[activePreset];
+  if (isPlainObject(exact)) return exact;
+  const wanted = activePreset.trim().toLowerCase();
+  for (const [name, preset] of Object.entries(presets)) {
+    if (name.toLowerCase() === wanted && isPlainObject(preset)) return preset;
+  }
+  return undefined;
+}
+
+/** Capabilities a tier resolves to, `undefined` when nothing is declared. */
+function resolvedCapabilities(
+  tier: Record<string, unknown>,
+  models: Record<string, ModelAlias> | undefined,
+): string[] | undefined {
+  if (Array.isArray(tier.capabilities)) {
+    return tier.capabilities.filter((c): c is string => typeof c === "string");
+  }
+  const use = tier.use;
+  if (typeof use === "string" && models !== undefined && Object.hasOwn(models, use)) {
+    const declared = models[use]!.capabilities;
+    if (declared !== undefined) return declared;
+  }
+  return undefined;
+}
+
+const BRANCH_CAPABILITY_CHECKS: ReadonlySet<string> = new Set(["vision", "audio"]);
+
+/**
+ * A `branches` entry must point at a tier the config actually defines, and —
+ * for capabilities a text model cannot fake (vision/audio) — at a model that
+ * declares it.
+ *
+ * The tier check is scoped to branch-enabled presets: the shipped config keeps
+ * its branches in the `daily` preset, and a preset that hosts no branch at all
+ * (e.g. `anthropic`) must keep loading. A tier that exists in NO preset is
+ * always an error, as is a missing tier in a preset that hosts other branches.
+ */
+function validateBranches(
+  branches: Record<string, BranchConfig> | undefined,
+  presets: Record<string, unknown>,
+  models: Record<string, ModelAlias> | undefined,
+  activePreset: unknown,
+): void {
+  if (branches === undefined) return;
+  const entries = Object.entries(branches);
+  if (entries.length === 0) return;
+
+  const activeTiers = activePresetTiers(presets, activePreset);
+  const available = activeTiers === undefined ? [] : Object.keys(activeTiers);
+  const branchEnabled =
+    activeTiers !== undefined &&
+    entries.some(([, branch]) => Object.hasOwn(activeTiers, branch.tier));
+
+  for (const [name, branch] of entries) {
+    const inActive = activeTiers !== undefined && Object.hasOwn(activeTiers, branch.tier);
+    const hostingPreset = Object.values(presets).find(
+      (preset) => isPlainObject(preset) && Object.hasOwn(preset, branch.tier),
+    ) as Record<string, unknown> | undefined;
+    if (hostingPreset === undefined) {
+      throw new Error(
+        `tiers.json: 'branches.${name}.tier' is '${branch.tier}', which is not a tier in any preset (active preset tiers: ${available.length > 0 ? available.join(", ") : "none"})`,
+      );
+    }
+    if (!inActive && branchEnabled) {
+      throw new Error(
+        `tiers.json: 'branches.${name}.tier' is '${branch.tier}', which is not a tier in the active preset (available: ${available.join(", ")})`,
+      );
+    }
+    if (!BRANCH_CAPABILITY_CHECKS.has(branch.capability)) continue;
+    const tier = (inActive && activeTiers !== undefined ? activeTiers[branch.tier] : hostingPreset[branch.tier]) as
+      | Record<string, unknown>
+      | undefined;
+    if (!isPlainObject(tier)) continue;
+    const capabilities = resolvedCapabilities(tier, models);
+    // Unknown is not wrong: a model that declares no capabilities is not checked.
+    if (capabilities === undefined || capabilities.includes(branch.capability)) continue;
+    const owner = typeof tier.use === "string" && tier.use !== "" ? `alias '${tier.use}'` : "the tier";
+    throw new Error(
+      `tiers.json: 'branches.${name}' needs capability '${branch.capability}', but tier '${branch.tier}' (${owner}) declares only [${capabilities.join(", ")}]`,
+    );
   }
 }
 
@@ -3038,7 +3564,17 @@ export function validateConfig(raw: unknown): RouterConfig {
     throw new Error("tiers.json: 'activePreset' must be a non-empty string");
   }
 
-  const presets = validatePresets(obj);
+  // Declarative model plumbing: validate the new blocks first, then resolve
+  // `use` / `variant: null` before anything downstream reads `presets`. A
+  // resolver throw is a load-time error by design (an unknown alias or a tier
+  // with neither `model` nor `use` is knowable without the network).
+  const models = validateModels(obj.models);
+  const providers = validateProviders(obj.providers);
+  const resolvedPresets = resolveModelAliases(obj.presets, models);
+
+  const presets = validatePresets(
+    resolvedPresets === obj.presets ? obj : { ...obj, presets: resolvedPresets },
+  );
   validateActivePreset(obj, presets);
   validateCoreKeys(obj);
   validateModes(obj);
@@ -3055,21 +3591,48 @@ export function validateConfig(raw: unknown): RouterConfig {
   validateFalseRefusalDetection(obj);
   const routing = validateRouting(obj.routing);
   const healthCheck = validateHealthCheck(obj.healthCheck);
+  // Top-level capability axis; absent ⇒ feature off.
+  const branches = parseBranches(obj.branches);
+  validateBranches(branches, presets, models, obj.activePreset);
   // Never throws: a bad entry is dropped, and buildConfig reports it as a notice.
   const roleAgents = sanitizeRoleAgents(obj.roleAgents).value;
 
   const cfg = raw as RouterConfig;
-  return withValidatedSnapshots(cfg, { enforcement, routing, roleAgents, healthCheck });
+  const withBranches = branches === undefined ? cfg : { ...cfg, branches };
+  // Resolution rebuilt `presets` only when a tier actually changed; otherwise
+  // the parsed object is kept as-is (identity preserved, as before).
+  const withPresets =
+    resolvedPresets === obj.presets
+      ? withBranches
+      : { ...withBranches, presets: resolvedPresets as Record<string, Preset> };
+  return withValidatedSnapshots(withPresets, {
+    enforcement,
+    routing,
+    roleAgents,
+    healthCheck,
+    ...(models === undefined ? {} : { models }),
+    ...(providers === undefined ? {} : { providers }),
+  });
 }
 
 /**
  * Recursively merge `override` onto `base`. Plain objects merge key-by-key;
- * arrays and scalars are replaced wholesale (so e.g. an overridden `rules` or
- * `whenToUse` list replaces rather than appends). `undefined` values in the
- * override are skipped so they never blow away a base value. With
- * `nullRemoves` (#80), a `null` in the override removes the key from the
- * result instead, at every depth, and one with nothing to remove leaves no
- * trace; an array is still replaced as a whole, `null` entries included.
+ * arrays and scalars are replaced wholesale (so a plain `rules` or `whenToUse`
+ * list replaces rather than appends). `undefined` values in the override are
+ * skipped so they never blow away a base value, and an explicit `null` is a
+ * value like any other (a tier's `variant: null` is turned into "no variant" by
+ * the resolver that runs after the merge). With `nullRemoves` (#80), a `null`
+ * in the override removes the key from the result instead, at every depth, and
+ * one with nothing to remove leaves no trace; an array is still replaced as a
+ * whole, `null` entries included.
+ *
+ * Append keys: a key suffixed with `+` whose base and override values are BOTH
+ * arrays is concatenated into `[...base, ...override]` and stored under the key
+ * WITHOUT the `+` (`rules+`, `whenToUse+`, `candidates+`, `overrideRules+`,
+ * `capabilities+`). When the base is missing or not an array the override
+ * replaces it, still stored without the `+` — so a first layer may use `rules+`
+ * and later layers may keep appending to it. Works at any depth, because the
+ * rule lives in this loop rather than in a key table.
  */
 export function deepMerge(base: unknown, override: unknown, options: { nullRemoves?: boolean } = {}): unknown {
   if (!isPlainObject(base) || !isPlainObject(override)) {
@@ -3077,12 +3640,15 @@ export function deepMerge(base: unknown, override: unknown, options: { nullRemov
   }
 
   const result: Record<string, unknown> = { ...base };
-  for (const [key, value] of Object.entries(override)) {
+  for (const [rawKey, value] of Object.entries(override)) {
     if (value === undefined) continue;
     // `__proto__` from a parsed override would replace the merged object's own
     // prototype rather than becoming a key. Whoever writes the config file can
     // already do worse, so this is tidiness rather than a boundary, but a merge
     // helper should not be the thing that reparents an object.
+    const append = rawKey.length > 1 && rawKey.endsWith("+");
+    // The `+` is merge syntax, never part of the stored key.
+    const key = append ? rawKey.slice(0, -1) : rawKey;
     if (key === "__proto__" || key === "constructor") continue;
     if (options.nullRemoves === true) {
       const inherited = Object.hasOwn(result, key) ? result[key] : undefined;
@@ -3092,10 +3658,16 @@ export function deepMerge(base: unknown, override: unknown, options: { nullRemov
       else result[key] = value;
       continue;
     }
-    result[key] =
-      key in result && isPlainObject(result[key]) && isPlainObject(value)
-        ? deepMerge(result[key], value)
-        : value;
+    const current = key in result ? result[key] : undefined;
+    if (append) {
+      result[key] =
+        Array.isArray(current) && Array.isArray(value) ? [...current, ...value] : value;
+    } else {
+      result[key] =
+        isPlainObject(current) && isPlainObject(value)
+          ? deepMerge(current, value)
+          : value;
+    }
   }
   return result;
 }

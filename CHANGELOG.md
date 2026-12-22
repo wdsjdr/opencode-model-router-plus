@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.18.0-fork.1] - 2026-12-22
+
+Fork-local release. Rebased the fork onto upstream v2.18.0; upstream history follows below.
+
+### Changed
+- Rebased onto upstream v2.18.0: OpenCode host compatibility through 2.6.x (background children on 2.3+,
+  background-result ordering fix, delegation depth guard), cost-aware routing engine, health preflight,
+  role continuation, /router-goal, plan executor, and Windows/git-safety fixes.
+- Re-applied the fork features on the new baseline: declarative models/providers/use, capability
+  branches (@animator, @eyes, @ears) and router_listen.
+- Provider-profile diagnostics are now emitted only when a providers registry is defined; callers
+  without one get the original heuristics and warning messages.
+
+### Fixed
+- variant: null and key+ append keys still work alongside upstream's nullRemoves deep-merge option.
+
+## [2.9.0-fork.2] - 2026-11-12
+
+### Fixed
+- `router_listen` now returns audio as a data URI. The v2 host rejects `file://` references with
+  "Local file references must be read with Media.file(path) before sending", so `@ears` could
+  never actually hear the clip.
+- `@ears` listens directly with its audio-capable model instead of being required to run
+  `scripts/transcribe.py`; the script remains available as an optional standalone helper.
+- Listening keeps the source channel layout (stereo is no longer downmixed) and uses 128 kbps MP3.
+- Slice mode validates `start`/`duration` and tells the model to offset timestamps back to the
+  original file.
+- Media branches now answer the question asked instead of following a mandatory five-part audit.
+
+### Added
+- `tests/listen.test.mjs` (run with `npm run test:listen`) covers whole-file and slice output,
+  stereo preservation, and argument validation.
+
+## [2.9.0-fork.1] - 2026-11-07
+
+Fork-local release. Entries above 2.9.0-fork.1 are upstream history and are left unmodified.
+
+### Added
+- Professional capability branches: `@animator` (frontend), `@eyes` (vision), `@ears` (audio), with a capability-preflight section in the delegation protocol.
+- Declarative `models` alias registry and per-tier `use`.
+- `providers` capability profiles (`family`, `effortKnob`, `maxEffort`) replacing model-id family guessing; legacy heuristics remain as a warned fallback.
+- `variant: null` clears an inherited variant.
+- `key+` array-append merge semantics (`rules+`, `whenToUse+`, `candidates+`, `overrideRules+`, `capabilities+`).
+- `schema/opencode-model-router.schema.json`, `examples/`, `docs/` (bilingual), `scripts/transcribe.py`.
+
+### Changed
+- `src/router/agent-options.ts` resolves provider profiles before falling back to id-based heuristics.
+
 ## [2.18.0] - 2026-12-22
 
 ### Added

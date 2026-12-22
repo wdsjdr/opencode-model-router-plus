@@ -25,6 +25,7 @@ import {
 } from "./router/config";
 import type { RouterConfig, TierConfig, Preset, ModeConfig, EffortLevel } from "./router/config";
 import { buildAgentOptions, warnAgentOptionsEffortOnce } from "./router/agent-options";
+import { listenToAudio } from "./router/listen";
 import { gitTools, nearestCheckout, type GitRootResolver } from "./router/git-tools";
 import { forgetHandles } from "./router/diff-handles";
 import { gitMetadataUnknownDirectoryRefusal, gitMetadataWriteRefusal } from "./router/git-metadata-guard";
@@ -1132,7 +1133,11 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
   const planCommandMarker = Symbol.for("opencode-model-router.plan-command");
   let userPlanCommandDefined = false;
   let warnedPlanCommandConflict = false;
-  const effortOverrides = createEffortOverrideStore({ logger: routerWarn });
+  const effortOverrides = createEffortOverrideStore({
+    logger: routerWarn,
+    // Read late so a `/preset` rebuild or a config reload picks up new profiles.
+    providers: () => cfg.providers,
+  });
   let warnedGraderParams = false;
   const depthBanners = new Map<string, string>();
   const warnedNoCallID = new Set<string>();
@@ -2192,6 +2197,26 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
       await logger.flush();
     },
     tool: {
+      // Audio/vision branches need the media itself, not a path: the host turns
+      // this tool's `attachments` into model-visible file parts.
+      router_listen: tool({
+        description:
+          "Listen to an audio or video file. Returns the audio as an attachment the model can hear. Omit start/duration to listen to the whole file; pass them to listen to a slice (seconds).",
+        args: {
+          path: tool.schema.string().describe("Absolute path to the audio or video file."),
+          start: tool.schema
+            .number()
+            .optional()
+            .describe("Start offset in seconds. Omit to start at the beginning."),
+          duration: tool.schema
+            .number()
+            .optional()
+            .describe("Length in seconds. Omit to listen to the rest of the file."),
+        },
+        async execute(args: { path: string; start?: number; duration?: number }) {
+          return listenToAudio(args.path, args.start, args.duration);
+        },
+      }),
       ...(rolesAtStart && routerPlan !== undefined ? { router_plan: {
         ...routerPlan,
         execute: async (args, context) => await planActionCallerAllowed(context?.sessionID, args?.action, args?.planId)
@@ -3574,7 +3599,7 @@ const ModelRouterPlugin: Plugin = async (ctx: RouterPluginInput) => {
         }
 
         // Apply provider-specific options
-        const opts = buildAgentOptions(tier, name, logger);
+        const opts = buildAgentOptions(tier, name, logger, cfg.providers);
         if (Object.keys(opts).length > 0) {
           agentDef.options = opts;
         }

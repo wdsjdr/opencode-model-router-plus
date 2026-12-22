@@ -1,6 +1,7 @@
 import { resolveRouting } from "./config";
 import type { RouterConfig, Preset, ModeConfig } from "./config";
 import type { RoleKind, RoleSpec } from "./roles";
+import { buildBranchesProtocol } from "./branches";
 import { ROLE_MENU_INTENT, ROUTER_BUDGET_NOTE_PREFIX } from "./prompts";
 // The leaf module, not `protocol-line.ts`: that one imports this file (QA-P22-1-11).
 import { generateRolesTaxonomy } from "../routing/engine/roles-taxonomy";
@@ -186,8 +187,12 @@ export function buildDecomposeHint(cfg: RouterConfig): string {
 export function buildDelegationProtocol(cfg: RouterConfig): string {
   const tiers = getActiveTiers(cfg);
 
+  // Branch tiers are listed in their own section, never in the cost-tier line.
+  const branchNames = new Set(Object.keys(cfg.branches ?? {}));
+
   // Compact tier summary: @name=model/variant(costRatio)
   const tierLine = Object.entries(tiers)
+    .filter(([name]) => !branchNames.has(name))
     .map(([name, t]) => {
       const short = t.model.split("/").pop() ?? t.model;
       const v = t.variant ? `/${t.variant}` : "";
@@ -208,6 +213,7 @@ export function buildDelegationProtocol(cfg: RouterConfig): string {
   const rulesLine = effectiveRules.map((r, i) => `${i + 1}.${r}`).join(" ");
 
   const fallback = buildFallbackInstructions(cfg);
+  const branches = buildBranchesProtocol(cfg);
 
   return [
     `## Model Delegation Protocol (MANDATORY)`,
@@ -221,6 +227,7 @@ export function buildDelegationProtocol(cfg: RouterConfig): string {
     ...(taxonomy ? [taxonomy, ``] : []),
     ...(decompose ? [decompose, ``] : []),
     `Rules: ${rulesLine}`,
+    ...(branches ? [``, branches] : []),
     ...(fallback ? [``, fallback] : []),
     ``,
     `When dispatching: batch related @fast searches into one call and run independent ones in parallel (several Task calls in one message); give @medium concrete context (paths, patterns, how to verify).`,

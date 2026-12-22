@@ -715,7 +715,7 @@ function buildEffortBump(cfg: RouterConfig): EffortBumpPolicy | null {
   const entries: Array<[string, { base: EffortLevel; bound: EffortLevel }]> = [];
   for (const [name, tier] of Object.entries(getActiveTiers(cfg) ?? {})) {
     if (typeof tier?.model !== "string") continue;
-    const ceiling = effortCeilingFor(tier);
+    const ceiling = effortCeilingFor(tier, cfg.providers);
     // A non-null ceiling also validates the configured effort (D7).
     if (ceiling === null || tier.effort === undefined) continue;
     const base = tier.effort;

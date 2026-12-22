@@ -1,4 +1,4 @@
-import { buildAgentOptions, effortCeilingFor, effortRank } from "../router/agent-options";
+import { buildAgentOptions, effortCeilingFor, effortRank, type ProviderProfiles } from "../router/agent-options";
 import { EFFORT_LEVELS, type EffortLevel, type TierConfig } from "../router/config";
 
 export const EFFORT_OVERRIDE_KEYS = ["effort", "reasoningEffort"] as const;
@@ -37,7 +37,12 @@ function nonempty(value: unknown): value is string {
 }
 
 export function createEffortOverrideStore(
-  opts: { maxEntries?: number; logger?: Logger } = {},
+  opts: {
+    maxEntries?: number;
+    logger?: Logger;
+    /** Provider profiles, read per call so a config reload is picked up. */
+    providers?: () => ProviderProfiles;
+  } = {},
 ): EffortOverrideStore {
   const logger = opts.logger ?? { warn: (message: string) => console.warn(`[model-router] ${message}`) };
   const builderLogger = {
@@ -73,12 +78,13 @@ export function createEffortOverrideStore(
           warn(logger, "Effort override requires a provider/model identity; override refused");
           return;
         }
-        const ceiling = effortCeilingFor(snapshot);
+        const providers = opts.providers?.();
+        const ceiling = effortCeilingFor(snapshot, providers);
         if (ceiling === null || effortRank(effort) > effortRank(ceiling)) {
           warn(logger, `Effort override for ${sessionID} exceeds the tier ceiling; override refused`);
           return;
         }
-        const options = buildAgentOptions({ ...snapshot, effort }, tierName, builderLogger);
+        const options = buildAgentOptions({ ...snapshot, effort }, tierName, builderLogger, providers);
         const keys: Entry["keys"] = {};
         for (const key of EFFORT_OVERRIDE_KEYS) {
           if (Object.hasOwn(options, key)) keys[key] = options[key];

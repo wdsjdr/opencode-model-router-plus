@@ -15,3 +15,14 @@ coverage/
 
 .smoke-out/
 /.cpx-smoke-*/
+
+# Fork additions: Python helper cache and local media probes
+__pycache__/
+*.pyc
+.env.*
+.vitest-cache/
+.vite/
+*.log
+/test/*.mp3
+/test/*.m4a
+/test/*.wav

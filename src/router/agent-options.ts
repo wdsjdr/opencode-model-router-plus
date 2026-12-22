@@ -12,7 +12,14 @@ import type { PluginLogger } from "./logger";
  * configured with; this one decides what is actually sent. They are kept apart
  * on purpose: `/tiers` should not warn, downgrade or drop keys.
  */
-import type { EffortLevel, TierConfig } from "./config";
+import type {
+  EffortKnob,
+  EffortLevel,
+  ProviderFamily,
+  ProviderProfile,
+  ProviderProfileOverride,
+  TierConfig,
+} from "./config";
 import { EFFORT_LEVELS } from "./config";
 import { isAdaptiveOnlyClaudeModel, isClaudeModel } from "./protocol";
 
@@ -55,6 +62,139 @@ function isOpenAIModel(model: string): boolean {
   return s.startsWith("openai/") || /\bgpt-/.test(s) || /(^|[/\-_])o[134]([/\-_]|$)/.test(s);
 }
 
+/**
+ * Provider profiles (see `RouterConfig.providers`). Keys may be a provider id
+ * (`opencode-go`), a provider-plus-model-prefix (`opencode-go/kimi-`), or a full
+ * model reference (`opencode-go/kimi-k2.7-code`), so a gateway serving several
+ * upstream model families can be described per family.
+ */
+export type ProviderProfiles = Record<string, ProviderProfile> | undefined;
+
+/** The part of a `provider/model` ref before the first `/`. */
+export function providerIdOf(model: string): string | undefined {
+  const i = model.indexOf("/");
+  return i > 0 ? model.slice(0, i) : undefined;
+}
+
+/**
+ * The `providers` key that applies to a full `provider/model` reference, or
+ * undefined when nothing matches. First match wins:
+ *
+ *   1. a key equal to the full reference;
+ *   2. the longest key containing `/` that prefixes the reference;
+ *   3. a key equal to the provider id;
+ *   4. no key (the caller falls back to the model-id heuristics).
+ */
+export function providerProfileKeyOf(
+  model: string,
+  providers: ProviderProfiles,
+): string | undefined {
+  if (providers === undefined) return undefined;
+
+  // 1. The full reference, written out exactly.
+  if (Object.hasOwn(providers, model)) return model;
+
+  // 2. The longest `provider/prefix` that the reference starts with. Suffix
+  // matching is a raw `startsWith`, so a key must spell the prefix exactly;
+  // the slash requirement keeps step 3 from being shadowed by a bare id.
+  let longest: string | undefined;
+  for (const key of Object.keys(providers)) {
+    if (!key.includes("/")) continue;
+    if (!model.startsWith(key)) continue;
+    if (longest === undefined || key.length > longest.length) longest = key;
+  }
+  if (longest !== undefined) return longest;
+
+  // 3. The provider id alone.
+  const providerId = providerIdOf(model);
+  if (providerId !== undefined && Object.hasOwn(providers, providerId)) {
+    return providerId;
+  }
+  return undefined;
+}
+
+interface ResolvedProvider {
+  providerId: string | undefined;
+  /** The `providers` key that matched, when the profile is declared. */
+  profileKey: string | undefined;
+  family: ProviderFamily;
+  effortKnob: EffortKnob | null;
+  maxEffort: EffortLevel | null;
+  /** Token budgets used by the `thinkingBudget` knob, per effort level. */
+  thinkingBudgets: Partial<Record<EffortLevel, number>>;
+  /** True when the profile came from `providers` or an inline override. */
+  declared: boolean;
+}
+
+/** Cap defaults per family, matching what the old id-guessing hardcoded. */
+function defaultMaxEffort(family: ProviderFamily): EffortLevel | null {
+  if (family === "anthropic") return "max";
+  if (family === "openai") return "high";
+  return null;
+}
+
+/** Gemini 2.5-style budgets when a profile does not map its own. */
+const DEFAULT_THINKING_BUDGETS: Record<EffortLevel, number> = {
+  low: 2048,
+  medium: 8192,
+  high: 16384,
+  xhigh: 24576,
+  max: 32768,
+};
+
+/**
+ * The provider profile for a full `provider/model` reference: the matching
+ * `providers` key (exact reference > longest `provider/prefix` > provider id)
+ * when declared, otherwise today's model-id heuristics. An inline `override`
+ * (from `models.<alias>.provider` or a tier's own `provider`) is merged on top
+ * field by field — `Object.hasOwn` distinguishes an explicit `null` (clear the
+ * cap / knob) from a key that was not written. Never warns — the decision to
+ * warn belongs to {@link buildAgentOptions}, which knows whether effort was
+ * asked for at all.
+ */
+export function resolveProvider(
+  model: string,
+  providers: ProviderProfiles,
+  override?: ProviderProfileOverride,
+): ResolvedProvider {
+  const providerId = providerIdOf(model);
+  const profileKey = providerProfileKeyOf(model, providers);
+  const profile = profileKey !== undefined ? providers?.[profileKey] : undefined;
+  let family: ProviderFamily;
+  let effortKnob: EffortKnob | null;
+  let maxEffort: EffortLevel | null;
+  let thinkingBudgets: Partial<Record<EffortLevel, number>>;
+  let declared = false;
+  if (profile !== undefined) {
+    family = profile.family;
+    effortKnob = profile.effortKnob;
+    maxEffort =
+      profile.maxEffort !== undefined ? profile.maxEffort : defaultMaxEffort(profile.family);
+    thinkingBudgets = profile.thinkingBudgets ?? {};
+    declared = true;
+  } else {
+    family = isClaudeModel(model) ? "anthropic" : isOpenAIModel(model) ? "openai" : "other";
+    effortKnob =
+      family === "anthropic" ? "effort" : family === "openai" ? "reasoningEffort" : null;
+    maxEffort = defaultMaxEffort(family);
+    thinkingBudgets = {};
+  }
+  if (override !== undefined) {
+    declared = true;
+    if (Object.hasOwn(override, "family") && override.family !== undefined) {
+      family = override.family;
+      // A family switch re-derives the default cap unless the override pins one.
+      if (!Object.hasOwn(override, "maxEffort")) maxEffort = defaultMaxEffort(family);
+    }
+    if (Object.hasOwn(override, "effortKnob")) effortKnob = override.effortKnob ?? null;
+    if (Object.hasOwn(override, "maxEffort")) maxEffort = override.maxEffort ?? null;
+    if (Object.hasOwn(override, "thinkingBudgets") && override.thinkingBudgets !== undefined) {
+      thinkingBudgets = override.thinkingBudgets;
+    }
+  }
+  return { providerId, profileKey, family, effortKnob, maxEffort, thinkingBudgets, declared };
+}
+
 export function effortRank(level: EffortLevel): number {
   return EFFORT_LEVELS.indexOf(level);
 }
@@ -69,17 +209,19 @@ export function minEffort(a: EffortLevel, b: EffortLevel): EffortLevel {
   return effortRank(a) <= effortRank(b) ? a : b;
 }
 
-export function effortCeilingFor(tier: TierConfig): EffortLevel | null {
+export function effortCeilingFor(
+  tier: TierConfig,
+  providers?: ProviderProfiles,
+): EffortLevel | null {
   if (tier.variant || tier.effort === undefined || !isEffortLevel(tier.effort)) return null;
-  if (isClaudeModel(tier.model)) {
+  const provider = resolveProvider(tier.model, providers, tier.provider);
+  if (provider.effortKnob === null) return null;
+  if (provider.effortKnob === "effort") {
     if (Boolean(tier.thinking?.budgetTokens) && !isAdaptiveOnlyClaudeModel(tier.model)) return null;
-    return "max";
-  }
-  if (isOpenAIModel(tier.model)) {
+  } else if (provider.effortKnob === "reasoningEffort") {
     if (tier.reasoning?.effort) return null;
-    return "high";
   }
-  return null;
+  return provider.maxEffort;
 }
 
 /**
@@ -97,11 +239,19 @@ export function effortCeilingFor(tier: TierConfig): EffortLevel | null {
  * per tier. A key is
  * only ever present when something asked for it — an unset `effort` leaves no
  * trace in the returned object.
+ *
+ * Which wire key receives `effort` comes from the `providers` profile matching
+ * the full model reference — an exact key, the longest `provider/prefix` key,
+ * or the provider id, in that order — when the config declares one
+ * (`effortKnob`, capped by `maxEffort`); only an undeclared model falls back to
+ * the model-id heuristics, with a one-time warning naming the exact reference
+ * and the key to declare.
  */
 export function buildAgentOptions(
   tier: TierConfig,
   tierName = tier.model,
   logger?: PluginLogger,
+  providers?: ProviderProfiles,
 ): Record<string, unknown> {
   const opts: Record<string, unknown> = {};
 
@@ -156,39 +306,85 @@ export function buildAgentOptions(
         `tier ${tierName}: invalid effort '${String(effort)}' ignored`,
         logger,
       );
-    } else if (isClaude) {
-      if (hasThinkingBudget) {
-        warnAgentOptionsEffortOnce(
-          `anthropic-conflict:${tierName}`,
-          `tier ${tierName}: both thinking and effort set; explicit thinking wins`,
-          logger,
-        );
-      } else {
-        opts.effort = effort;
+    } else {
+      const provider = resolveProvider(tier.model, providers, tier.provider);
+      const providerId = provider.providerId ?? tier.model;
+      // Profile diagnostics only when a `providers` registry is actually in
+      // play: a caller that passes no registry gets the historical heuristics
+      // and warn-once messages, with no nudge to declare profiles.
+      if (providers !== undefined && !provider.declared) {
+        if (provider.effortKnob === null) {
+          warnAgentOptionsEffortOnce(
+            `unknown-provider:${tierName}:${tier.model}`,
+            `tier ${tierName}: effort ignored for unknown provider family '${tier.model}' (provider '${providerId}'); declare providers.${providerId} or a prefix key like providers.'${providerId}/<prefix>-' to map it explicitly`,
+            logger,
+          );
+        } else {
+          warnAgentOptionsEffortOnce(
+            `provider-fallback:${tier.model}`,
+            `provider '${providerId}' has no 'providers.${providerId}' profile for model '${tier.model}'; guessing the effort mapping from the model id — declare providers.${providerId} or a prefix key like providers.'${providerId}/<prefix>-' to make it explicit`,
+            logger,
+          );
+        }
       }
-    } else if (isOpenAIModel(tier.model)) {
-      if (tier.reasoning?.effort) {
+      if (provider.effortKnob === null) {
+        // Declared `effortKnob: null` = effort is intentionally dropped for this
+        // provider. Silence is the contract; the tier asked, the provider has no
+        // such knob. Without a registry this is the legacy unknown-family case.
+        if (providers === undefined) {
+          warnAgentOptionsEffortOnce(
+            `unknown-provider:${tierName}`,
+            `tier ${tierName}: effort ignored for unknown provider family '${tier.model}'`,
+            logger,
+          );
+        }
+      } else if (provider.effortKnob === "effort") {
+        if (hasThinkingBudget) {
+          warnAgentOptionsEffortOnce(
+            `anthropic-conflict:${tierName}`,
+            `tier ${tierName}: both thinking and effort set; explicit thinking wins`,
+            logger,
+          );
+        } else {
+          opts.effort = effort;
+        }
+      } else if (tier.reasoning?.effort) {
         warnAgentOptionsEffortOnce(
           `openai-conflict:${tierName}`,
           `tier ${tierName}: both reasoning.effort and effort set; explicit reasoning wins`,
           logger,
         );
-      } else if (effort === "xhigh" || effort === "max") {
+      } else if (provider.effortKnob === "thinkingLevel") {
+        // Gemini 3/4 takes a discrete level, not tokens; xhigh/max have no
+        // equivalent, so they cap at high (after the provider's own cap).
+        const capped =
+          provider.maxEffort !== null && effortRank(effort) > effortRank(provider.maxEffort)
+            ? provider.maxEffort
+            : effort;
+        const thinkingLevel = effortRank(capped) > effortRank("high") ? "high" : capped;
+        opts.thinkingConfig = { thinkingLevel, includeThoughts: true };
+      } else if (provider.effortKnob === "thinkingBudget") {
+        // Gemini 2.5 takes a token budget; the profile may map effort levels
+        // explicitly, otherwise the documented defaults apply.
+        const budget = provider.thinkingBudgets[effort] ?? DEFAULT_THINKING_BUDGETS[effort];
+        opts.thinkingConfig = { thinkingBudget: budget, includeThoughts: true };
+      } else if (
+        provider.maxEffort !== null &&
+        effortRank(effort) > effortRank(provider.maxEffort)
+      ) {
         warnAgentOptionsEffortOnce(
-          `openai-downgrade:${tierName}:${effort}`,
-          `tier ${tierName}: downgrading effort '${effort}' to 'high' because OpenAI reasoning_effort only supports low, medium, or high`,
+          provider.family === "openai"
+            ? `openai-downgrade:${tierName}:${effort}`
+            : `effort-downgrade:${tierName}:${effort}`,
+          provider.family === "openai"
+            ? `tier ${tierName}: downgrading effort '${effort}' to '${provider.maxEffort}' because OpenAI reasoning_effort only supports low, medium, or high`
+            : `tier ${tierName}: downgrading effort '${effort}' to '${provider.maxEffort}' because provider '${providerId}' caps effort there`,
           logger,
         );
-        opts.reasoningEffort = "high";
+        opts.reasoningEffort = provider.maxEffort;
       } else {
         opts.reasoningEffort = effort;
       }
-    } else {
-      warnAgentOptionsEffortOnce(
-        `unknown-provider:${tierName}`,
-        `tier ${tierName}: effort ignored for unknown provider family '${tier.model}'`,
-        logger,
-      );
     }
   }
 
