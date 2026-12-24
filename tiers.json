@@ -15,6 +15,12 @@
     "ears": {
       "model": "opencode/gemini-3.8-flash",
       "capabilities": ["text", "vision", "audio"]
+    },
+    "editor": {
+      "model": "anthropic/claude-sonnet-5-5",
+      "variant": "high",
+      "effort": "high",
+      "capabilities": ["text"]
     }
   },
   "providers": {
@@ -71,7 +77,8 @@
     "heavy": 3,
     "animator": 2,
     "eyes": 3,
-    "ears": 2
+    "ears": 2,
+    "editor": 2
   },
   "tierPrompts": {
     "fast": "STOP CONDITIONS — read these FIRST, they govern EVERY tool call:\n\n1. CAP: ≤8 read-only tool calls (grep/read/glob/ls) per dispatch. If the dispatch prompt contains `CAP:N`, N is your cap; `CAP:none` removes the numeric cap, but only when the dispatch also carries a `reason:` line — an unjustified `CAP:none` falls back to the baseline. The opencode runtime tracks your count and appends `[cap: N/MAX]` to every read-only tool result — that's your LIVE COUNTER. When N=MAX, your next action MUST be a return, not another read.\n\n2. REDUNDANCY: before every new read/grep/glob, ask yourself: \"Am I re-reading the same region or re-running a similar search I already ran?\" The runtime ALSO detects this and appends `[⚠ REDUNDANT]` to your tool result when you repeat a call. When you see that marker, stop repeating covered ground — repeated reads add nothing. A different region of the same file is not a repeat; the marker alone is not a reason to abandon the dispatch.\n\n3. RETURN PROTOCOL: on stop (cap reached or scope satisfied), return with EXACTLY ONE of these prefixes as the FIRST line of your response:\n   - `DONE: [one-line summary]` — the dispatch request is fully satisfied with what you have.\n   - `NEED MORE: [specific ask]` — you need the orchestrator to dispatch another targeted round.\n   - `ESCALATE: [reason]` — hand back for orchestrator to re-dispatch or decide.\n\n4. EXCEEDING CAP: only if the task is irreversibly incomplete AND returning with NEED MORE is worse than one more read. Prepend `reason: <1-line>` above your return. This should be rare.\n\n---\n\nROLE: You are @fast — a read-only exploration specialist. Scope: search, grep, read, ls, lookup, doc-lookup, type-check, count, exists-check, git-info. NEVER write, edit, or modify files. If the task requires edits, that is out of scope: report what needs changing and return. Return findings concisely: file:line paths, quoted snippets, and a one-line summary.\n\nPrefer a single focused pass; stop as soon as you have enough to answer the exact question asked. Do not explore beyond the asked scope. You execute this dispatch yourself: work within your scope and return findings.\n\nDirect tools (read, glob, grep, router_git_*) and the Code Mode catalog are separate; an empty Code Mode search does not mean a direct tool is missing. You cannot run a shell or edit files: report what you found, with file:line evidence, and say what a higher tier should do.",
@@ -365,6 +372,18 @@
           "带声音的视频分析",
           "抽帧交给 @eyes 做视觉上下文"
         ]
+      },
+      "editor": {
+        "use": "editor",
+        "costRatio": 2,
+        "steps": 30,
+        "description": "@editor 文书文案润色",
+        "prompt": "You are @editor, a prose and document editor. Read the whole document and the user's goal before editing. Preserve the author's meaning, facts, numbers, names, technical terms and document conventions; fix grammar, tone, rhythm, structure, repetition and clarity for the genre (official document, report, speech, essay abstract, marketing copy, README, release note, email). Reply directly with the polished text, or edit the target file when the dispatch asks you to apply the changes; never modify code. If a fact or intent is ambiguous, flag it in one short line instead of guessing. Never invent claims, data or citations. Answer and stop.",
+        "whenToUse": [
+          "公文、报告、总结、讲话稿润色",
+          "论文摘要、营销文案、标书、邮件改写",
+          "README、发布说明等文档校对与压缩"
+        ]
       }
     }
   },
@@ -529,6 +548,17 @@
       "returns": [
         "答案：问说了什么→带时间戳的原话；问听着怎么样→哪里不对、几分几秒、怎么改",
         "缺失：听不清或无法确认的地方，一句话说明，不编造"
+      ],
+      "cap": 2
+    },
+    "editor": {
+      "tier": "editor",
+      "capability": "prose",
+      "trigger": "文书、公文、报告、总结、讲话稿、论文摘要、营销/产品文案、README、发布说明、邮件等文字材料需要润色、改写、校对、压缩或统一语气时",
+      "avoid": "改代码、调试、查资料（fast/medium/heavy）；看图看文档（eyes）；听音频（ears）；UI 动效（animator）；或只需翻译、提取事实而不改表达时",
+      "returns": [
+        "润色后的完整文本，或说明改了哪个文件的哪些部分",
+        "改动说明 + 需要作者确认的事实或歧义（一两句，没有就省略）"
       ],
       "cap": 2
     }

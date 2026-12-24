@@ -29,6 +29,7 @@ them by name when the task calls for their specialty.
 | `@animator` | frontend | Frontend motion and rendering — CSS/SVG/Canvas/WebGL/p5/Three.js, complex interaction, visualisation work | Conclusion + list of changed files + self-check evidence (build, screenshot) + open issues | 2 |
 | `@eyes` | vision | Images, screenshots, PDF pages, UI reproduction, video frames — when you need to know what is actually on screen and how it differs from the target | Observations item by item with frame/page numbers (only what was really seen) → difference from target → missing information → suggested next step | 3 |
 | `@ears` | audio | Audio, speech, video with sound — when you need to hear what was said or judge how it sounds | Listens directly through `router_listen` (whole file or a slice) and answers the question: the words heard, or concrete listening feedback with timestamps when useful; never invents speech or observations | 2 |
+| `@editor` | prose | Documents and copy — official documents, reports, speeches, abstracts, marketing copy, README, release notes, emails — when they need polishing, rewriting, proofreading, tightening or a consistent tone | The polished text (or the edited file) + a short note on what changed and any fact or ambiguity the author must confirm | 2 |
 
 The branch catalogue (trigger, reply contract, per-session cap, fallback) lives in the `branches`
 section of `tiers.json` and is rendered into the system prompt by `src/router/branches.ts`. The
@@ -136,9 +137,9 @@ Verify the registration:
 opencode-cli debug agents --standalone
 ```
 
-The output should list `animator`, `eyes` and `ears` alongside the cost tiers (`fast`, `medium`,
-`heavy`). If the branches are missing, the host is still running the previous `plugins` list —
-restart it and open a new session.
+The output should list `animator`, `eyes`, `ears` and `editor` alongside the cost tiers (`fast`,
+`medium`, `heavy`). If the branches are missing, the host is still running the previous `plugins`
+list — restart it and open a new session.
 
 ## Configuration
 

@@ -9,15 +9,16 @@ The router has two axes.
 - **Cost tiers** (`fast` / `medium` / `heavy`) answer *how expensive is this task*, and are chosen automatically from the task itself.
 - **Branches** answer a different question: *what kind of work cannot be done by the orchestrator at all*. A text-only model cannot see a screenshot, hear a recording, or reliably judge a rendered animation — no amount of effort fixes that.
 
-Branches never participate in cost auto-routing. They are dispatched by name (`@animator`, `@eyes`, `@ears`) or by the trigger conditions declared for them. In `tiers.json` a branch is an ordinary preset tier (so the plugin registers it as a subagent like any other tier) plus an entry in the top-level `branches` table that tells the orchestrator when to reach for it and what a valid reply looks like.
+Branches never participate in cost auto-routing. They are dispatched by name (`@animator`, `@eyes`, `@ears`, `@editor`) or by the trigger conditions declared for them. In `tiers.json` a branch is an ordinary preset tier (so the plugin registers it as a subagent like any other tier) plus an entry in the top-level `branches` table that tells the orchestrator when to reach for it and what a valid reply looks like.
 
-## 2. The three branches
+## 2. The four branches
 
 | Branch | Capability | Typical binding | Access | Cap |
 |---|---|---|---|---|
 | `@animator` | `frontend` | a strong frontend model at high effort | read/write, runs builds and screenshots, cannot delegate | 2 / turn |
 | `@eyes` | `vision` | a vision-capable flash model | read-only | 3 / turn |
 | `@ears` | `audio` | an audio-input model and `ffmpeg` | configured by the host's agent permissions | 2 / turn |
+| `@editor` | `prose` | a strong prose model at medium or high effort | read/write for the target document, cannot delegate | 2 / turn |
 
 The models above are the ones shipped in `presets.daily`; bind your own by editing the preset (section 5).
 
@@ -47,6 +48,14 @@ The models above are the ones shipped in `presets.daily`; bind your own by editi
 - **Cap:** 2 dispatches per turn.
 - **When audio input is unavailable:** say so; a transcript or signal analysis is not a substitute for listening. Omit `start` and `duration` to listen to the whole file, or specify a slice in seconds.
 
+### `@editor` — `prose`
+
+- **Dispatch when:** official documents, reports, summaries, speeches, paper abstracts, marketing or product copy, READMEs, release notes, or emails need polishing, rewriting, proofreading, tightening, or a consistent tone.
+- **Do not dispatch when:** the task is code work, debugging, or fact lookup (use the cost tiers), an image or audio question (use `@eyes` / `@ears`), or a pure translation/extraction that should not change the wording.
+- **Reply contract:** the polished text (or the edited file when the dispatch asks to apply changes), plus a short note on key changes and any fact or ambiguity the author must confirm.
+- **Cap:** 2 dispatches per turn.
+- **Boundaries:** preserve the author's meaning, facts, numbers, names, terminology, and document conventions. Never invent claims, data, or citations, and never modify code.
+
 ## 3. Capability preflight (mandatory)
 
 Dispatch a vision/audio branch **first**, with absolute paths, only when (a) you are a text-only model, or (b) the task needs frame-by-frame video analysis or a dense visual comparison you cannot settle from your own view. If you can already see or hear the material yourself, inspect it first and dispatch only for analysis that is genuinely beyond you.
@@ -60,6 +69,7 @@ Never infer media content from a filename, a file dimension, a metadata field, o
 The `returns` field is not advisory prose. It defines the shape of an acceptable answer:
 
 - A **media branch** must state what it observed (with frame/page numbers), what differs from the goal, and what is missing. "Not seen" is a correct answer; a plausible-sounding guess is not.
+- A **prose branch** must deliver the final revised text (or the edited file) plus a short change note; it preserves facts and flags ambiguity instead of inventing answers.
 - An **implementation branch** must self-verify and return conclusions, changed files, and residual issues — not a code essay and not a plan.
 
 A reply that does not satisfy the contract is a failed dispatch, regardless of how confident it sounds.
